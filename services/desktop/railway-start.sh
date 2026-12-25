@@ -58,11 +58,11 @@ readonly SELKIES_START_INTERVAL=2
 readonly SELKIES_CHECK_INTERVAL=30
 readonly SELKIES_MAX_FAILURES=6
 readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
-readonly PRESSURE_LIMIT=40
-readonly PRESSURE_CHECK_INTERVAL=5
-readonly PRESSURE_MAX_CHECKS=2
-readonly DESKTOP_OOM_SCORE=200
-readonly APP_MIN_PAGES=10240 # 40 MiB in 4 KiB pages
+readonly PRESSURE_LIMIT=30
+readonly APP_CHECK_INTERVAL=2
+readonly PRESSURE_MAX_CHECKS=3
+readonly APP_OOM_SCORE=500
+readonly APP_MIN_PAGES=4096 # 16 MiB in 4 KiB pages
 
 case ":${PATH}:" in
   *:/command:*) ;;
@@ -350,54 +350,58 @@ watch_selkies() {
   done
 }
 
-# Ends the desktop process the kernel would pick first when out of memory.
-# Only processes of the desktop session carry DESKTOP_OOM_SCORE or more. The
-# session itself, shells, package installs and small programs are left alone.
-end_largest_app() {
-  local dir adj score name pages best_pid="" best_score=0 best_name=""
+# Gives every larger app a high OOM score and puts the largest one in APP_PID
+# and APP_NAME. The parts of the desktop itself, shells and package installs are
+# left alone. Without this the kernel ends Selkies or the XFCE session first:
+# each is bigger than a single browser tab. An inherited score does not work,
+# because Chromium resets its own.
+mark_apps() {
+  local dir name pages adj largest=0
+  APP_PID="" APP_NAME=""
   for dir in /proc/[0-9]*; do
-    { read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
-    (( adj >= DESKTOP_OOM_SCORE )) || continue
-    { read -r score < "${dir}/oom_score" && read -r name < "${dir}/comm" && read -r _ pages _ < "${dir}/statm"; } 2> /dev/null || continue
+    { read -r _ pages _ < "${dir}/statm" && read -r name < "${dir}/comm" && read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
     (( pages >= APP_MIN_PAGES )) || continue
     case "$name" in
-      xfce* | xfwm* | xfdesktop | xfsettingsd | xfconfd | dbus-* | startwm* | bash | sh | sudo | apt* | dpkg*) continue ;;
+      selkies* | Xvfb | nginx | pulseaudio | s6-* | catatonit | podman-init | cupsd | polkitd | udisksd | cron) continue ;;
+      xfce* | xfwm* | xfdesktop | xfsettingsd | xfconfd | wrapper-* | dbus-* | gvfs* | at-spi* | startwm* | bash | sh | sudo | apt* | dpkg*) continue ;;
     esac
-    if (( score > best_score )); then
-      best_score="$score" best_pid="${dir#/proc/}" best_name="$name"
+    if (( adj < APP_OOM_SCORE )); then
+      { printf '%s' "$APP_OOM_SCORE" > "${dir}/oom_score_adj"; } 2> /dev/null
+    fi
+    if (( pages > largest )); then
+      largest="$pages" APP_PID="${dir#/proc/}" APP_NAME="$name"
     fi
   done
-  [[ -n "$best_pid" ]] || return 0
-  log "WARNING: out of memory: closing '${best_name}' (pid ${best_pid}) to keep the desktop responsive. Give the service more RAM to run more apps."
-  kill -KILL "$best_pid" 2> /dev/null
 }
 
-# Just below its memory limit a container can stall for minutes, re-reading
+# Share of the last 10 s in which every process waited for memory, in PRESSURE.
+read_pressure() {
+  local kind avg10 _
+  PRESSURE=0
+  while read -r kind avg10 _; do
+    if [[ "$kind" == full && "$avg10" =~ ^avg10=([0-9]+) ]]; then
+      PRESSURE="${BASH_REMATCH[1]}"
+    fi
+  done 2> /dev/null < "$PRESSURE_FILE"
+}
+
+# Keeps the desktop itself alive when apps need more memory than there is.
+# Just below its memory limit a container can also stall for minutes, re-reading
 # program code from disk, before the kernel's OOM killer acts. /healthz then
-# times out and Railway restarts everything. When all processes together wait
-# for memory PRESSURE_LIMIT percent of the time, one app is closed instead.
+# times out and Railway restarts everything, so the largest app is closed first.
 guard_memory() {
-  local kind avg10 rest own_score checks=0
+  local APP_PID="" APP_NAME="" PRESSURE=0 checks=0
   set +e
-  [[ -r "$PRESSURE_FILE" ]] || return 0
-  # A runtime that starts everything at a high score hides which are apps.
-  read -r own_score < /proc/self/oom_score_adj
-  (( own_score < DESKTOP_OOM_SCORE )) || return 0
   exec {TIMER_FD}<> "${READY_DIR}/guard-timer"
   while true; do
-    pause "$PRESSURE_CHECK_INTERVAL"
-    avg10=0
-    while read -r kind avg10 rest; do
-      [[ "$kind" == full ]] && break
-    done < "$PRESSURE_FILE"
-    avg10="${avg10#avg10=}"
-    avg10="${avg10%%.*}"
-    if [[ "$avg10" =~ ^[0-9]+$ ]] && (( avg10 >= PRESSURE_LIMIT )); then
-      if (( ++checks >= PRESSURE_MAX_CHECKS )); then
-        end_largest_app
-        checks=0
-      fi
-    else
+    pause "$APP_CHECK_INTERVAL"
+    mark_apps
+    read_pressure
+    if (( PRESSURE < PRESSURE_LIMIT )); then
+      checks=0
+    elif (( ++checks >= PRESSURE_MAX_CHECKS )) && [[ -n "$APP_PID" ]]; then
+      log "WARNING: out of memory: closing '${APP_NAME}' (pid ${APP_PID}) to keep the desktop responsive. Give the service more RAM to run more apps."
+      kill -KILL "$APP_PID" 2> /dev/null
       checks=0
     fi
   done
