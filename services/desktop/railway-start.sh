@@ -74,6 +74,13 @@ is_port() {
   [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( $1 <= 65535 ))
 }
 
+# free_port FIRST USED...: the first port from FIRST upwards not in USED.
+free_port() {
+  local port="$1" used=" ${*:2} "
+  while [[ "$used" == *" ${port} "* ]]; do port=$(( port + 1 )); done
+  printf '%s\n' "$port"
+}
+
 # A failed start leaves the user with a dead deploy, so unusable values are
 # replaced by safe ones with a warning instead.
 lock_login() {
@@ -98,9 +105,16 @@ validate_settings() {
     log "WARNING: CUSTOM_WS_PORT must be a port number (got '${ws_port}'). Using ${DEFAULT_WS_PORT}."
     ws_port="$DEFAULT_WS_PORT"
   fi
+  # Railway checks and routes to PORT, so PORT stays and the internal ports move.
+  # Not possible for 3001: init-nginx rewrites that number in its site file.
+  if (( PORT == DEFAULT_HTTPS_PORT )); then
+    log "WARNING: PORT ${DEFAULT_HTTPS_PORT} is reserved. Using ${DEFAULT_PORT}: set PORT to ${DEFAULT_PORT} in the service Variables."
+    PORT="$DEFAULT_PORT"
+  fi
   if (( PORT == https_port || PORT == ws_port || https_port == ws_port )); then
-    log "WARNING: PORT ${PORT}, CUSTOM_HTTPS_PORT ${https_port} and CUSTOM_WS_PORT ${ws_port} must differ. Using ${DEFAULT_PORT}, ${DEFAULT_HTTPS_PORT} and ${DEFAULT_WS_PORT}."
-    PORT="$DEFAULT_PORT" https_port="$DEFAULT_HTTPS_PORT" ws_port="$DEFAULT_WS_PORT"
+    https_port="$(free_port "$DEFAULT_HTTPS_PORT" "$PORT")"
+    ws_port="$(free_port "$DEFAULT_WS_PORT" "$PORT" "$https_port")"
+    log "WARNING: PORT ${PORT}, CUSTOM_HTTPS_PORT and CUSTOM_WS_PORT must differ. Using ${https_port} and ${ws_port} for the last two."
   fi
   export CUSTOM_HTTPS_PORT="$https_port" CUSTOM_WS_PORT="$ws_port"
   if [[ -n "${CUSTOM_PORT:-}" && "${CUSTOM_PORT}" != "$PORT" ]]; then
@@ -302,7 +316,8 @@ watch_selkies() {
       failures=0
     elif (( ++failures >= SELKIES_MAX_FAILURES )); then
       log "WARNING: Selkies has not answered for $(( failures * SELKIES_CHECK_INTERVAL )) s. Restarting it; the desktop session keeps running."
-      s6-svc -r "$SELKIES_SERVICE"
+      # SIGKILL: a hung process may never act on SIGTERM. s6 starts it again.
+      s6-svc -k "$SELKIES_SERVICE"
       failures=0
     fi
   done
