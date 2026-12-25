@@ -21,6 +21,10 @@
 #     steps and services (display, D-Bus, audio, nginx, Selkies, the
 #     desktop session, cron) start in their declared order, and
 #     s6-supervise restarts any service that dies.
+#     Selkies is then watched: /healthz turns healthy once it has answered,
+#     and a Selkies that hangs is restarted on its own. Railway keeps calling
+#     /healthz on a live deploy and kills the whole container when it fails,
+#     so a busy desktop must not make it fail.
 #  6. Reinstalls requested distribution packages in the background.
 #  7. SIGTERM: services go down in order, s6-svscan stops, exit 0. If
 #     s6-svscan dies on its own, exit 1 so Railway restarts the container.
@@ -45,6 +49,12 @@ readonly DEFAULT_USER="ubuntu"
 readonly DEFAULT_SHM_SIZE="1G"
 readonly SVSCAN_START_TRIES=100
 readonly STOP_TIMEOUT_MS=10000
+readonly READY_DIR="/run/railway-desktop"
+readonly READY_FILE="${READY_DIR}/ready"
+readonly SELKIES_SERVICE="${SCANDIR}/svc-selkies"
+readonly SELKIES_START_INTERVAL=2
+readonly SELKIES_CHECK_INTERVAL=30
+readonly SELKIES_MAX_FAILURES=6
 
 case ":${PATH}:" in
   *:/command:*) ;;
@@ -55,6 +65,7 @@ readonly S6_PATH="$PATH"
 
 SVSCAN_PID=""
 STAGE2_PID=""
+WATCH_PID=""
 
 log() { printf '[railway-start] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -192,8 +203,8 @@ prepare_s6_runtime() {
   if [[ ! -L /var/run ]]; then
     log "WARNING: /var/run is not a symlink to /run."
   fi
-  rm -rf "$S6_RUN_DIR" "$SCANDIR" /run/uncaught-logs "$S6_LIVE" "${S6_LIVE}":*
-  install -d -m 0755 "$S6_RUN_DIR" "$SCANDIR" "${S6_RUN_DIR}/basedir/bin"
+  rm -rf "$S6_RUN_DIR" "$SCANDIR" /run/uncaught-logs "$S6_LIVE" "${S6_LIVE}":* "$READY_DIR"
+  install -d -m 0755 "$READY_DIR" "$S6_RUN_DIR" "$SCANDIR" "${S6_RUN_DIR}/basedir/bin"
   # Same path as s6-overlay's halt, for scripts that stop the container with it.
   printf '#!/bin/sh\nexec /command/s6-svscanctl -t %s\n' "$SCANDIR" > "${S6_RUN_DIR}/basedir/bin/halt"
   chmod 0755 "${S6_RUN_DIR}/basedir/bin/halt"
@@ -273,8 +284,35 @@ stage2() {
   nice -n 10 /usr/local/bin/railway-pkg-restore &
 }
 
+selkies_answers() {
+  curl -fsS -o /dev/null --max-time 10 "http://127.0.0.1:${CUSTOM_WS_PORT}${SUBFOLDER:-/}api/health" 2> /dev/null
+}
+
+# Runs in the background. Marks the desktop ready for /healthz after Selkies'
+# first answer, then restarts only Selkies when it stays silent. Every command
+# may fail while the container is out of memory or processes; the loop goes on.
+watch_selkies() {
+  local failures=0
+  set +e
+  until selkies_answers; do sleep "$SELKIES_START_INTERVAL"; done
+  : > "$READY_FILE"
+  while true; do
+    sleep "$SELKIES_CHECK_INTERVAL"
+    if selkies_answers; then
+      failures=0
+    elif (( ++failures >= SELKIES_MAX_FAILURES )); then
+      log "WARNING: Selkies has not answered for $(( failures * SELKIES_CHECK_INTERVAL )) s. Restarting it; the desktop session keeps running."
+      s6-svc -r "$SELKIES_SERVICE"
+      failures=0
+    fi
+  done
+}
+
 # shellcheck disable=SC2329 # called from the signal trap
 stop_services() {
+  if [[ -n "$WATCH_PID" ]]; then
+    kill "$WATCH_PID" 2> /dev/null || true
+  fi
   if [[ -n "$STAGE2_PID" ]] && kill -0 "$STAGE2_PID" 2> /dev/null; then
     log "Startup still running: stopping all supervised processes."
   elif [[ -e "$S6_LIVE" ]]; then
@@ -317,6 +355,8 @@ main() {
   start_svscan
   stage2 &
   STAGE2_PID=$!
+  watch_selkies &
+  WATCH_PID=$!
   supervise
 }
 

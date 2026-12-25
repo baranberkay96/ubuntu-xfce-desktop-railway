@@ -14,16 +14,21 @@
 #     railway-start writes /etc/nginx/.htpasswd before nginx starts.
 #  2. Both server blocks get an Origin check (cross-site requests carrying
 #     the browser's cached login are refused), anti-framing headers, and an
-#     unauthenticated /healthz that proxies to Selkies' /api/health.
+#     unauthenticated /healthz that is healthy once railway-start has seen
+#     Selkies answer.
 #  3. nginx.conf: 2 workers instead of "auto" (one per host CPU, which on
 #     Railway's large hosts means dozens of processes), no CPU pinning, and
 #     the error log on stderr so it reaches the Railway logs.
+#  4. The desktop session gets a higher OOM score, so that when memory runs
+#     out the kernel ends a desktop app and not Selkies or nginx.
 set -Eeuo pipefail
 
 readonly SRC_DIR="/tmp/railway-desktop"
 readonly SITE_TEMPLATE="/defaults/default.conf"
 readonly NGINX_CONF="/etc/nginx/nginx.conf"
 readonly NGINX_WORKERS=2
+readonly DESKTOP_RUN="/etc/s6-overlay/s6-rc.d/svc-de/run"
+readonly DESKTOP_OOM_SCORE=300
 readonly SITE_INCLUDE='^([[:space:]]*)include /etc/nginx/(sites-enabled/\*|http\.d/\*\.conf);$'
 
 die() { printf '[patch-image] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -99,6 +104,12 @@ patch_nginx_conf() {
   require_count "$NGINX_CONF" '^error_log stderr crit;$' 1
 }
 
+patch_desktop_run() {
+  require_count "$DESKTOP_RUN" '^#!/usr/bin/with-contenv bash$' 1
+  sed -i "1a echo ${DESKTOP_OOM_SCORE} > /proc/self/oom_score_adj 2> /dev/null || true" "$DESKTOP_RUN"
+  require_count "$DESKTOP_RUN" "^echo ${DESKTOP_OOM_SCORE} > /proc/self/oom_score_adj" 1
+}
+
 # Renders the patched template the way init-nginx does (default ports,
 # CUSTOM_WS_PORT 8082, SUBFOLDER /) and runs "nginx -t" on the patched
 # nginx.conf with that site in place of the site include, so a broken edit fails
@@ -129,6 +140,7 @@ main() {
   check_snippets
   patch_site_template
   patch_nginx_conf
+  patch_desktop_run
   test_rendered_config
   printf '[patch-image] OK: auth always on, /healthz added, nginx workers=%s\n' "$NGINX_WORKERS"
 }
