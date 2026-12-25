@@ -62,6 +62,7 @@ readonly PRESSURE_LIMIT=40
 readonly PRESSURE_CHECK_INTERVAL=5
 readonly PRESSURE_MAX_CHECKS=2
 readonly DESKTOP_OOM_SCORE=200
+readonly APP_MIN_PAGES=10240 # 40 MiB in 4 KiB pages
 
 case ":${PATH}:" in
   *:/command:*) ;;
@@ -226,7 +227,9 @@ prepare_s6_runtime() {
     log "WARNING: /var/run is not a symlink to /run."
   fi
   rm -rf "$S6_RUN_DIR" "$SCANDIR" /run/uncaught-logs "$S6_LIVE" "${S6_LIVE}":* "$READY_DIR"
-  install -d -m 0755 "$READY_DIR" "$S6_RUN_DIR" "$SCANDIR" "${S6_RUN_DIR}/basedir/bin"
+  install -d -m 0755 "$READY_DIR"
+  mkfifo -m 0600 "${READY_DIR}/watch-timer" "${READY_DIR}/guard-timer"
+  install -d -m 0755 "$S6_RUN_DIR" "$SCANDIR" "${S6_RUN_DIR}/basedir/bin"
   # Same path as s6-overlay's halt, for scripts that stop the container with it.
   printf '#!/bin/sh\nexec /command/s6-svscanctl -t %s\n' "$SCANDIR" > "${S6_RUN_DIR}/basedir/bin/halt"
   chmod 0755 "${S6_RUN_DIR}/basedir/bin/halt"
@@ -306,39 +309,60 @@ stage2() {
   nice -n 10 /usr/local/bin/railway-pkg-restore &
 }
 
-selkies_answers() {
-  curl -fsS -o /dev/null --max-time 10 "http://127.0.0.1:${CUSTOM_WS_PORT}${SUBFOLDER:-/}api/health" 2> /dev/null
+# The two background loops below use bash builtins only. Starting a program can
+# fail when the container is out of processes, which ends a bash subshell, and
+# stalls when it is out of memory.
+
+# pause SECONDS: sleep without a process. Needs an open TIMER_FD.
+pause() {
+  read -r -t "$1" -u "$TIMER_FD" || true
 }
 
-# Runs in the background. Marks the desktop ready for /healthz after Selkies'
-# first answer, then restarts only Selkies when it stays silent. Every command
-# may fail while the container is out of memory or processes; the loop goes on.
+selkies_answers() {
+  local fd status=""
+  { exec {fd}<> "/dev/tcp/127.0.0.1/${CUSTOM_WS_PORT}"; } 2> /dev/null || return 1
+  printf 'GET %sapi/health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "${SUBFOLDER:-/}" >&"$fd" 2> /dev/null
+  read -r -t 10 -u "$fd" status
+  exec {fd}>&-
+  [[ "$status" == HTTP/*" 200"* ]]
+}
+
+# Marks the desktop ready for /healthz after Selkies' first answer, then
+# restarts only Selkies when it stays silent.
 watch_selkies() {
   local failures=0
   set +e
-  until selkies_answers; do sleep "$SELKIES_START_INTERVAL"; done
+  trap '' PIPE
+  exec {TIMER_FD}<> "${READY_DIR}/watch-timer"
+  until selkies_answers; do pause "$SELKIES_START_INTERVAL"; done
   : > "$READY_FILE"
   while true; do
-    sleep "$SELKIES_CHECK_INTERVAL"
+    pause "$SELKIES_CHECK_INTERVAL"
     if selkies_answers; then
       failures=0
     elif (( ++failures >= SELKIES_MAX_FAILURES )); then
       log "WARNING: Selkies has not answered for $(( failures * SELKIES_CHECK_INTERVAL )) s. Restarting it; the desktop session keeps running."
-      # SIGKILL: a hung process may never act on SIGTERM. s6 starts it again.
-      s6-svc -k "$SELKIES_SERVICE"
+      # What "s6-svc -k" sends: SIGKILL, because a hung process may ignore
+      # SIGTERM. s6 starts Selkies again.
+      printf 'k' 1<> "${SELKIES_SERVICE}/supervise/control"
       failures=0
     fi
   done
 }
 
 # Ends the desktop process the kernel would pick first when out of memory.
-# Only processes of the desktop session carry DESKTOP_OOM_SCORE or more.
+# Only processes of the desktop session carry DESKTOP_OOM_SCORE or more. The
+# session itself, shells, package installs and small programs are left alone.
 end_largest_app() {
-  local dir adj score name best_pid="" best_score=0 best_name=""
+  local dir adj score name pages best_pid="" best_score=0 best_name=""
   for dir in /proc/[0-9]*; do
     { read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
     (( adj >= DESKTOP_OOM_SCORE )) || continue
-    { read -r score < "${dir}/oom_score" && read -r name < "${dir}/comm"; } 2> /dev/null || continue
+    { read -r score < "${dir}/oom_score" && read -r name < "${dir}/comm" && read -r _ pages _ < "${dir}/statm"; } 2> /dev/null || continue
+    (( pages >= APP_MIN_PAGES )) || continue
+    case "$name" in
+      xfce* | xfwm* | xfdesktop | xfsettingsd | xfconfd | dbus-* | startwm* | bash | sh | sudo | apt* | dpkg*) continue ;;
+    esac
     if (( score > best_score )); then
       best_score="$score" best_pid="${dir#/proc/}" best_name="$name"
     fi
@@ -352,14 +376,16 @@ end_largest_app() {
 # program code from disk, before the kernel's OOM killer acts. /healthz then
 # times out and Railway restarts everything. When all processes together wait
 # for memory PRESSURE_LIMIT percent of the time, one app is closed instead.
-# Bash builtins only: starting a program would stall as well.
 guard_memory() {
-  local kind avg10 rest timer checks=0
+  local kind avg10 rest own_score checks=0
   set +e
   [[ -r "$PRESSURE_FILE" ]] || return 0
-  exec {timer}<> <(:)
+  # A runtime that starts everything at a high score hides which are apps.
+  read -r own_score < /proc/self/oom_score_adj
+  (( own_score < DESKTOP_OOM_SCORE )) || return 0
+  exec {TIMER_FD}<> "${READY_DIR}/guard-timer"
   while true; do
-    read -r -t "$PRESSURE_CHECK_INTERVAL" -u "$timer"
+    pause "$PRESSURE_CHECK_INTERVAL"
     avg10=0
     while read -r kind avg10 rest; do
       [[ "$kind" == full ]] && break
