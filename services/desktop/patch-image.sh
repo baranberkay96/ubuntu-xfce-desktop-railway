@@ -21,6 +21,7 @@
 #     the error log on stderr so it reaches the Railway logs.
 #  4. The desktop session gets a higher OOM score, so that when memory runs
 #     out the kernel ends a desktop app and not Selkies or nginx.
+#     Chromium gives its tabs 300 or more, so tabs go before the session.
 set -Eeuo pipefail
 
 readonly SRC_DIR="/tmp/railway-desktop"
@@ -28,7 +29,7 @@ readonly SITE_TEMPLATE="/defaults/default.conf"
 readonly NGINX_CONF="/etc/nginx/nginx.conf"
 readonly NGINX_WORKERS=2
 readonly DESKTOP_RUN="/etc/s6-overlay/s6-rc.d/svc-de/run"
-readonly DESKTOP_OOM_SCORE=300
+readonly DESKTOP_OOM_SCORE=200
 readonly SITE_INCLUDE='^([[:space:]]*)include /etc/nginx/(sites-enabled/\*|http\.d/\*\.conf);$'
 
 die() { printf '[patch-image] ERROR: %s\n' "$*" >&2; exit 1; }

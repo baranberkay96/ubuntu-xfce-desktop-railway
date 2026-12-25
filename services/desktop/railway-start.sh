@@ -25,6 +25,8 @@
 #     and a Selkies that hangs is restarted on its own. Railway keeps calling
 #     /healthz on a live deploy and kills the whole container when it fails,
 #     so a busy desktop must not make it fail.
+#     When memory pressure stalls the container, the largest desktop app is
+#     closed (guard_memory).
 #  6. Reinstalls requested distribution packages in the background.
 #  7. SIGTERM: services go down in order, s6-svscan stops, exit 0. If
 #     s6-svscan dies on its own, exit 1 so Railway restarts the container.
@@ -55,6 +57,11 @@ readonly SELKIES_SERVICE="${SCANDIR}/svc-selkies"
 readonly SELKIES_START_INTERVAL=2
 readonly SELKIES_CHECK_INTERVAL=30
 readonly SELKIES_MAX_FAILURES=6
+readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
+readonly PRESSURE_LIMIT=40
+readonly PRESSURE_CHECK_INTERVAL=5
+readonly PRESSURE_MAX_CHECKS=2
+readonly DESKTOP_OOM_SCORE=200
 
 case ":${PATH}:" in
   *:/command:*) ;;
@@ -66,6 +73,7 @@ readonly S6_PATH="$PATH"
 SVSCAN_PID=""
 STAGE2_PID=""
 WATCH_PID=""
+GUARD_PID=""
 
 log() { printf '[railway-start] %s\n' "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
@@ -323,8 +331,57 @@ watch_selkies() {
   done
 }
 
+# Ends the desktop process the kernel would pick first when out of memory.
+# Only processes of the desktop session carry DESKTOP_OOM_SCORE or more.
+end_largest_app() {
+  local dir adj score name best_pid="" best_score=0 best_name=""
+  for dir in /proc/[0-9]*; do
+    { read -r adj < "${dir}/oom_score_adj"; } 2> /dev/null || continue
+    (( adj >= DESKTOP_OOM_SCORE )) || continue
+    { read -r score < "${dir}/oom_score" && read -r name < "${dir}/comm"; } 2> /dev/null || continue
+    if (( score > best_score )); then
+      best_score="$score" best_pid="${dir#/proc/}" best_name="$name"
+    fi
+  done
+  [[ -n "$best_pid" ]] || return 0
+  log "WARNING: out of memory: closing '${best_name}' (pid ${best_pid}) to keep the desktop responsive. Give the service more RAM to run more apps."
+  kill -KILL "$best_pid" 2> /dev/null
+}
+
+# Just below its memory limit a container can stall for minutes, re-reading
+# program code from disk, before the kernel's OOM killer acts. /healthz then
+# times out and Railway restarts everything. When all processes together wait
+# for memory PRESSURE_LIMIT percent of the time, one app is closed instead.
+# Bash builtins only: starting a program would stall as well.
+guard_memory() {
+  local kind avg10 rest timer checks=0
+  set +e
+  [[ -r "$PRESSURE_FILE" ]] || return 0
+  exec {timer}<> <(:)
+  while true; do
+    read -r -t "$PRESSURE_CHECK_INTERVAL" -u "$timer"
+    avg10=0
+    while read -r kind avg10 rest; do
+      [[ "$kind" == full ]] && break
+    done < "$PRESSURE_FILE"
+    avg10="${avg10#avg10=}"
+    avg10="${avg10%%.*}"
+    if [[ "$avg10" =~ ^[0-9]+$ ]] && (( avg10 >= PRESSURE_LIMIT )); then
+      if (( ++checks >= PRESSURE_MAX_CHECKS )); then
+        end_largest_app
+        checks=0
+      fi
+    else
+      checks=0
+    fi
+  done
+}
+
 # shellcheck disable=SC2329 # called from the signal trap
 stop_services() {
+  if [[ -n "$GUARD_PID" ]]; then
+    kill "$GUARD_PID" 2> /dev/null || true
+  fi
   if [[ -n "$WATCH_PID" ]]; then
     kill "$WATCH_PID" 2> /dev/null || true
   fi
@@ -372,6 +429,8 @@ main() {
   STAGE2_PID=$!
   watch_selkies &
   WATCH_PID=$!
+  guard_memory &
+  GUARD_PID=$!
   supervise
 }
 
