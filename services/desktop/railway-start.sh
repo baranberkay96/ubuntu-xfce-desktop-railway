@@ -58,9 +58,9 @@ readonly SELKIES_START_INTERVAL=2
 readonly SELKIES_CHECK_INTERVAL=30
 readonly SELKIES_MAX_FAILURES=6
 readonly PRESSURE_FILE="/sys/fs/cgroup/memory.pressure"
-readonly PRESSURE_LIMIT=30
+readonly PRESSURE_LIMIT=5
 readonly APP_CHECK_INTERVAL=2
-readonly PRESSURE_MAX_CHECKS=3
+readonly PRESSURE_MAX_CHECKS=2
 readonly APP_OOM_SCORE=500
 readonly APP_MIN_PAGES=4096 # 16 MiB in 4 KiB pages
 
