@@ -47,4 +47,9 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Push
-        run: docker push "${IMAGE}:sha-${GITHUB_SHA::12}"
+        # Not "docker push": it asks to mount the base layers from
+        # linuxserver/webtop, which this repository's token may not access.
+        run: |
+          skopeo copy --retry-times 3 --authfile "$HOME/.docker/config.json" \
+            "docker-daemon:${IMAGE}:sha-${GITHUB_SHA::12}" \
+            "docker://${IMAGE}:sha-${GITHUB_SHA::12}"
