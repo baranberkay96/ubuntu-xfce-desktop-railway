@@ -25,8 +25,7 @@
     "Desktop": {
       "icon": "https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/svg/ubuntu-linux.svg",
       "source": {
-        "repo": "baranberkay96/ubuntu-xfce-desktop-railway",
-        "rootDirectory": "/services/desktop"
+        "image": "ghcr.io/baranberkay96/ubuntu-xfce-desktop-railway:sha-b4ebabd185d9"
       },
       "startCommand": null,
       "preDeployCommand": null,

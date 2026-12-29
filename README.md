@@ -17,7 +17,7 @@ A browser desktop needs a display server, a desktop session, a streaming server,
 
 ## Dependencies for Ubuntu 26.04 XFCE Desktop Hosting
 
-- One service built from a small Dockerfile on top of `ghcr.io/linuxserver/webtop` (linuxserver.io) (no database, no external API keys)
+- One service running a prebuilt image, `ghcr.io/baranberkay96/ubuntu-xfce-desktop-railway`. GitHub Actions builds and tests it from this template's public repository, on top of `ghcr.io/linuxserver/webtop` (linuxserver.io). No database, no external API keys
 - A Railway volume mounted at `/config` for the home directory
 
 ### Deployment Dependencies
@@ -38,7 +38,7 @@ A browser desktop needs a display server, a desktop session, a streaming server,
 
 **First login**
 
-1. Wait for the deploy to turn healthy (the first build pulls a 1.2 GB image, so allow a few minutes).
+1. Wait for the deploy to turn healthy (Railway downloads a 1.3 GB image, so allow a few minutes).
 2. Open the public URL. The browser asks for a login.
 3. User `ubuntu` (or your `CUSTOM_USER`; letters, digits and `. _ @ -` only, otherwise it stays `ubuntu`), password = `PASSWORD` from the service Variables tab.
 4. The desktop appears and resizes to your browser window. The Selkies side menu has the clipboard box, file upload and download, audio, keyboard and display settings.
@@ -66,7 +66,7 @@ Railway has no GPUs. The desktop is drawn on the CPU (Mesa's software renderer),
 
 **Scaling and versions**
 
-The desktop is a single-user, volume-backed service: run one replica and scale it vertically. To upgrade, change the `FROM` line in `services/desktop/Dockerfile` to a newer release tag with its digest and redeploy. The home directory is kept.
+The desktop is a single-user, volume-backed service: run one replica and scale it vertically. To upgrade, set the service's image to a newer tag from [the repository's packages](https://github.com/baranberkay96/ubuntu-xfce-desktop-railway/pkgs/container/ubuntu-xfce-desktop-railway) and redeploy. The home directory is kept. To change the image itself, fork the repository, edit `services/desktop` and deploy your fork with that root directory.
 
 **Limits**
 
